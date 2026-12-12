@@ -1,0 +1,36 @@
+name: CI · Notification Lambda
+
+on:
+  pull_request:
+    paths:
+      - 'handler.py'
+      - 'build_zip.py'
+      - 'tests/**'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python 3.13 / tests and ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Run unit tests
+        run: python -B -m unittest discover -s tests -v
+      - name: Build and verify the Lambda ZIP
+        run: |
+          python -B build_zip.py
+          python -B -m zipfile -t dist/notification-lambda.zip

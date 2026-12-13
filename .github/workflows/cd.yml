@@ -1,0 +1,49 @@
+name: CD · Notification Lambda
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - handler.py
+      - build_zip.py
+      - 'tests/**'
+      - '.github/workflows/cd.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: cd-prod
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: prod
+    timeout-minutes: 15
+    env:
+      FUNCTION_NAME: ourcar-shop-notification-lambda
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Test and package
+        run: |
+          python -B -m unittest discover -s tests -v
+          python -B build_zip.py
+          python -m zipfile -t dist/notification-lambda.zip
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Update the Lambda provisioned by Terraform
+        run: |
+          aws lambda update-function-code --function-name "$FUNCTION_NAME" \
+            --zip-file fileb://dist/notification-lambda.zip >/dev/null
+          aws lambda wait function-updated --function-name "$FUNCTION_NAME"

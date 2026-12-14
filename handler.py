@@ -200,6 +200,8 @@ class Delivery:
             )
         except Exception as error:
             code = error_code(error)
+            if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", code):
+                LOG.warning("SES SendEmail failed. code=%s", code)
             if code in PERMANENT_SES_ERRORS:
                 self.update(email.message_id, owner, "FAILED")
                 LOG.warning("Notification rejected permanently by SES.")

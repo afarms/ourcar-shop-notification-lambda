@@ -128,6 +128,7 @@ class HandlerTest(unittest.TestCase):
         #assert
         self.assertEqual(failures, [{"itemIdentifier": "sqs-failed"}])
         self.assertEqual(retry, [])
+        self.assertIn("SES SendEmail failed. code=Throttling", "\n".join(logs.output))
         self.assertNotIn(RECIPIENT, "".join(logs.output))
         self.assertNotIn("MOCK-125", "".join(logs.output))
 
@@ -169,6 +170,7 @@ class HandlerTest(unittest.TestCase):
         #assert
         self.assertEqual(failures, [])
         self.assertEqual({item["status"] for item in self.records.values()}, {"SKIPPED", "FAILED"})
+        self.assertIn("SES SendEmail failed. code=MessageRejected", "\n".join(logs.output))
         self.assertNotIn(RECIPIENT, "".join(logs.output))
 
         #verify

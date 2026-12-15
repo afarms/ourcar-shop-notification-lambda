@@ -1,6 +1,6 @@
 # ourcar-shop-notification-lambda
 
-Função Python 3.13 com handler `handler.handler`, para execução fora da VPC com timeout de 10 s. O código usa a biblioteca padrão e o SDK Boto3 fornecido pelo runtime Lambda.
+Função Python 3.13 com handler `handler.handler`, para execução fora da VPC com timeout de 45 s. O código usa a biblioteca padrão e o SDK Boto3 fornecido pelo runtime Lambda.
 
 ## Entrada e envio
 
@@ -12,16 +12,24 @@ A função recebe lotes de `notification-command-queue` com `ReportBatchItemFail
 | `READY_FOR_PICKUP` | Orchestrator | Confirmação de que o veículo está pronto para retirada. |
 | `ORDER_CANCELED` | Orchestrator | Confirmação do cancelamento e motivo da SAGA. |
 
-A PK `messageId` da tabela é o ID do envelope, enquanto `batchItemFailures[].itemIdentifier` usa o ID do registro SQS. A gravação inicial usa `attribute_not_exists(messageId)` e `expiresAt` em segundos Unix. Após o aceite do SES, a função grava `SENT`. Reentregas com estado terminal são confirmadas. Envios com lease ativo aguardam nova entrega. Uma recusa transitória explícita libera o lease. Após timeout ambíguo ou falha ao gravar `SENT`, a próxima tentativa aguarda a expiração do lease de 30 s. Se o SES já tiver aceitado o envio, essa retentativa pode gerar uma duplicata.
+## SMTP e credenciais
 
-Envelopes inválidos e rejeições permanentes do SES são registrados de forma genérica e confirmados. Códigos vencidos ficam em `SKIPPED` e rejeições permanentes em `FAILED`. Falhas recuperáveis e registros ainda sem tempo para processamento retornam ao SQS. Logs omitem endereço, código, URL, payload e detalhes das exceções AWS.
+Gmail SMTP com STARTTLS obrigatório em `smtp.gmail.com:587`, com credenciais do AWS Secrets Manager em `ourcar-shop/prod/notification-smtp`. O JSON aceita `smtp_host` e `smtp_port` opcionais, `smtp_user` (alternativas `username` e `user`) e `smtp_password` (alternativa `password`). Use a Senha de App do Gmail. A conta autenticada é o remetente `From`.
 
-## Variáveis de ambiente
+A função lê o segredo com `secretsmanager:GetSecretValue` e reutiliza a configuração entre invocações quentes. Falha de autenticação limpa o cache. O cliente verifica o certificado e usa timeout de 10 s por operação de socket.
 
-| Variável | Valor |
+## Deduplicação e retry
+
+- O `messageId` do envelope identifica a entrega em `ourcar-shop-notification-delivery`. Uma gravação condicional reserva o envio por 60 s. O aceite SMTP gera `SENT`. Código vencido gera `SKIPPED`. Estados terminais impedem reenvio.
+- A fila entrega um registro por invocação com 270 s de visibilidade por padrão. Falhas de configuração, autenticação ou envio retornam o ID do SQS em `batchItemFailures` para retry e eventual DLQ. Envelopes inválidos são descartados.
+- Uma recusa explícita libera o bloqueio. Após timeout ambíguo, ele expira antes da próxima tentativa. Se o servidor aceitou a mensagem e a gravação de `SENT` falhou, pode haver duplicidade.
+- Os logs omitem endereços, conteúdo, credenciais e detalhes da exceção.
+
+## Configuração
+
+| Variável | Uso |
 | --- | --- |
-| `SES_SENDER_EMAIL` | Endereço da identidade verificada no SES |
-| `SES_SENDER_NAME` | Opcional, padrão `OurCar Notification` |
+| `SMTP_SECRET_ID` | Padrão `ourcar-shop/prod/notification-smtp` |
 | `AWS_REGION_NAME` | Região configurada pelo Terraform. Alternativa `AWS_REGION` do runtime. |
 | `NOTIFICATION_TABLE_NAME` | Padrão `ourcar-shop-notification-delivery` |
 | `NOTIFICATION_TTL_SECONDS` | Opcional, padrão `2592000` (30 dias) |
@@ -35,6 +43,6 @@ python -B -m unittest discover -s tests -v
 python -B build_zip.py
 ```
 
-Os testes usam mocks de DynamoDB e SES e dispensam AWS e rede. O build gera `dist/notification-lambda.zip` com `handler.py` na raiz e verifica a integridade do ZIP.
+Os testes usam mocks de DynamoDB, SMTP e Secrets Manager e dispensam AWS e rede. O build gera `dist/notification-lambda.zip` com `handler.py` na raiz e verifica a integridade do ZIP.
 
-Na Fase 4.4, publique o ZIP funcional na Lambda provisionada. O Terraform empacota o stub de infraestrutura na criação e ignora alterações posteriores do código. Configure `SES_SENDER_NAME` e `NOTIFICATION_TTL_SECONDS` na implantação caso precise alterar os padrões. Habilite o mapeamento SQS depois de publicar o código funcional e verificar a identidade SES.
+O CD atualiza o ZIP da função criada pelo Terraform. Habilite o consumo após publicar o handler e validar o envio.

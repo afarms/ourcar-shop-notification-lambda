@@ -4,18 +4,20 @@ import json
 import logging
 import os
 import re
+import smtplib
+import ssl
 import time
 from dataclasses import dataclass
 from datetime import datetime
-from email.utils import formataddr
+from email.message import EmailMessage
 from functools import lru_cache
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 
 LOG = logging.getLogger(__name__)
-LEASE_SECONDS = 30
-MIN_REMAINING_MS = 5_500
+LEASE_SECONDS = 60
+MIN_REMAINING_MS = 15_000
 PAYMENT = "ourcar-shop-payment-service"
 ORCHESTRATOR = "ourcar-shop-orchestrator"
 CANCEL_REASONS = {
@@ -26,7 +28,6 @@ CANCEL_REASONS = {
 }
 EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_{}\x60|~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 UTC_DATE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)")
-PERMANENT_SES_ERRORS = {"MessageRejected", "InvalidParameterValue", "ValidationError"}
 
 
 class InvalidEnvelope(ValueError):
@@ -132,10 +133,8 @@ def is_condition(error):
 
 
 class Delivery:
-    def __init__(self, table, ses, source, retention, now=time.time):
+    def __init__(self, table, retention, now=time.time):
         self.table = table
-        self.ses = ses
-        self.source = source
         self.retention = retention
         self.now = now
 
@@ -193,32 +192,61 @@ class Delivery:
             return
 
         try:
-            self.ses.send_email(
-                Source=self.source, Destination={"ToAddresses": [email.recipient]},
-                Message={"Subject": {"Data": email.subject, "Charset": "UTF-8"},
-                         "Body": {"Text": {"Data": email.body, "Charset": "UTF-8"}}},
-            )
-        except Exception as error:
-            code = error_code(error)
-            if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,127}", code):
-                LOG.warning("SES SendEmail failed. code=%s", code)
-            if code in PERMANENT_SES_ERRORS:
-                self.update(email.message_id, owner, "FAILED")
-                LOG.warning("Notification rejected permanently by SES.")
-                return
-            status = getattr(error, "response", {}).get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
-            if code and status < 500:
-                # SES returned an explicit client-side rejection. Release the lease for redelivery.
-                self.update(email.message_id, owner, "PENDING")
-            # A transport timeout or server error can be ambiguous. Leave the lease in place.
+            send_mail(email)
+        except smtplib.SMTPAuthenticationError:
+            smtp_settings.cache_clear()
+            self.update(email.message_id, owner, "PENDING")
+            LOG.warning("SMTP authentication failed.")
+            raise RetryDelivery() from None
+        except (smtplib.SMTPRecipientsRefused, smtplib.SMTPResponseException):
+            self.update(email.message_id, owner, "PENDING")
+            LOG.warning("SMTP request rejected.")
+            raise RetryDelivery() from None
+        except Exception:
+            # A disconnect after DATA can hide an accepted message. Keep the lease.
+            LOG.warning("SMTP configuration or transport failed.")
             raise RetryDelivery() from None
         self.update(email.message_id, owner, "SENT")
 
 
-def format_source(sender, name):
-    address(sender)
-    require(isinstance(name, str) and 0 < len(name) <= 128 and name.isprintable())
-    return formataddr((name, sender), charset="utf-8")
+@dataclass(frozen=True, repr=False)
+class SmtpSettings:
+    host: str
+    port: int
+    user: str
+    password: str
+
+
+@lru_cache(maxsize=1)
+def smtp_settings():
+    import boto3
+
+    region = os.environ.get("AWS_REGION_NAME") or os.environ.get("AWS_REGION")
+    secret_id = os.environ.get("SMTP_SECRET_ID", "ourcar-shop/prod/notification-smtp")
+    client = boto3.client("secretsmanager", region_name=region)
+    data = json.loads(client.get_secret_value(SecretId=secret_id)["SecretString"])
+    user = data.get("smtp_user") or data.get("username") or data.get("user")
+    password = data.get("smtp_password") or data.get("password")
+    host = data.get("smtp_host") or "smtp.gmail.com"
+    port = int(data.get("smtp_port", 587))
+    if not isinstance(password, str) or not password.strip() or not 1 <= port <= 65535:
+        raise ValueError("Invalid SMTP settings")
+    return SmtpSettings(host, port, address(user), password)
+
+
+def send_mail(email):
+    settings = smtp_settings()
+    message = EmailMessage()
+    message["From"] = settings.user
+    message["To"] = email.recipient
+    message["Subject"] = email.subject
+    message.set_content(email.body, charset="utf-8")
+    with smtplib.SMTP(settings.host, settings.port, timeout=10) as smtp:
+        smtp.ehlo()
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.ehlo()
+        smtp.login(settings.user, settings.password)
+        smtp.send_message(message)
 
 
 @lru_cache(maxsize=1)
@@ -228,15 +256,12 @@ def delivery_service():
 
     region = os.environ.get("AWS_REGION_NAME") or os.environ.get("AWS_REGION")
     table_name = os.environ.get("NOTIFICATION_TABLE_NAME", "ourcar-shop-notification-delivery")
-    source = format_source(os.environ["SES_SENDER_EMAIL"],
-                           os.environ.get("SES_SENDER_NAME", "OurCar Notification"))
     retention = int(os.environ.get("NOTIFICATION_TTL_SECONDS", "2592000"))
     if retention < LEASE_SECONDS:
         raise ValueError("Notification TTL is shorter than its lease.")
     config = Config(connect_timeout=0.3, read_timeout=0.7, retries={"total_max_attempts": 1})
     table = boto3.resource("dynamodb", region_name=region, config=config).Table(table_name)
-    ses = boto3.client("ses", region_name=region, config=config)
-    return Delivery(table, ses, source, retention)
+    return Delivery(table, retention)
 
 
 def handler(event, context):

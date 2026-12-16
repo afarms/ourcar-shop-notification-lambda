@@ -1,6 +1,7 @@
 # ourcar-shop-notification-lambda
 
 Função Python 3.13 com handler `handler.handler`, para execução fora da VPC com timeout de 45 s. O código usa a biblioteca padrão e o SDK Boto3 fornecido pelo runtime Lambda.
+Tem o objetivo de envio de notificações por e-mail utilizando SMTP. 
 
 ## Entrada e envio
 
